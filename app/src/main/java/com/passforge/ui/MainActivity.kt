@@ -255,19 +255,30 @@ fun UnlockedView(
     var searchQuery by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
     var showUrls by remember { mutableStateOf(true) }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         showUrls = repository.getShowUrls()
     }
 
-    val filteredEntries = remember(searchQuery, state.entries) {
-        if (searchQuery.isBlank()) state.entries
-        else state.entries.filter { entry ->
-            entry.title.contains(searchQuery, ignoreCase = true) ||
-            entry.username.contains(searchQuery, ignoreCase = true) ||
-            entry.url.contains(searchQuery, ignoreCase = true) ||
-            entry.groupPath.contains(searchQuery, ignoreCase = true)
+    val groups = remember(state.entries) {
+        state.entries.groupBy { it.groupPath.ifEmpty { "Ungrouped" } }
+            .toSortedMap()
+    }
+
+    val isSearching = searchQuery.isNotBlank()
+
+    val displayEntries = remember(searchQuery, selectedGroup, state.entries) {
+        when {
+            isSearching -> state.entries.filter { entry ->
+                entry.title.contains(searchQuery, ignoreCase = true) ||
+                entry.username.contains(searchQuery, ignoreCase = true) ||
+                entry.url.contains(searchQuery, ignoreCase = true) ||
+                entry.groupPath.contains(searchQuery, ignoreCase = true)
+            }
+            selectedGroup != null -> groups[selectedGroup] ?: emptyList()
+            else -> emptyList()
         }
     }
 
@@ -278,16 +289,32 @@ fun UnlockedView(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (selectedGroup != null && !isSearching) {
+                Text(
+                    text = "<",
+                    color = Color(0xFF4A9EFF),
+                    fontSize = 22.sp,
+                    modifier = Modifier
+                        .clickable { selectedGroup = null }
+                        .padding(end = 12.dp)
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "PassForge",
+                    text = if (selectedGroup != null && !isSearching)
+                        selectedGroup!!.substringAfterLast("/")
+                    else "PassForge",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Light,
                     color = Color.White,
                     letterSpacing = 2.sp
                 )
                 Text(
-                    text = "${state.entries.size} passwords",
+                    text = when {
+                        isSearching -> "${displayEntries.size} results"
+                        selectedGroup != null -> "${displayEntries.size} passwords"
+                        else -> "${groups.size} groups \u00B7 ${state.entries.size} passwords"
+                    },
                     color = Color(0xFF4ADE80),
                     fontSize = 13.sp
                 )
@@ -316,49 +343,10 @@ fun UnlockedView(
                 ServiceRow("Credential Manager", onOpenCredentialSettings)
 
                 var debugEnabled by remember { mutableStateOf(Debug.enabled) }
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A)),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Debug Logging", color = Color.White, modifier = Modifier.weight(1f), fontSize = 14.sp)
-                        Switch(
-                            checked = debugEnabled,
-                            onCheckedChange = { debugEnabled = it; Debug.enabled = it },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color(0xFF4A9EFF),
-                                checkedTrackColor = Color(0xFF1A3A5C)
-                            )
-                        )
-                    }
-                }
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A)),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Show URLs", color = Color.White, modifier = Modifier.weight(1f), fontSize = 14.sp)
-                        Switch(
-                            checked = showUrls,
-                            onCheckedChange = {
-                                showUrls = it
-                                scope.launch { repository.setShowUrls(it) }
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color(0xFF4A9EFF),
-                                checkedTrackColor = Color(0xFF1A3A5C)
-                            )
-                        )
-                    }
+                SettingsToggle("Debug Logging", debugEnabled) { debugEnabled = it; Debug.enabled = it }
+                SettingsToggle("Show URLs", showUrls) {
+                    showUrls = it
+                    scope.launch { repository.setShowUrls(it) }
                 }
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -384,25 +372,113 @@ fun UnlockedView(
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        if (filteredEntries.isEmpty() && searchQuery.isNotBlank()) {
+        if (isSearching || selectedGroup != null) {
+            if (displayEntries.isEmpty()) {
+                Text(
+                    text = if (isSearching) "No matches for \"$searchQuery\"" else "No entries in this group",
+                    color = Color(0xFF666666),
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
+                )
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(displayEntries) { entry ->
+                    EntryCard(entry, showUrl = showUrls)
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(groups.entries.toList()) { (groupName, entries) ->
+                    GroupCard(
+                        name = groupName,
+                        entryCount = entries.size,
+                        onClick = { selectedGroup = groupName }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun GroupCard(name: String, entryCount: Int, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A)),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                text = "No matches for \"$searchQuery\"",
-                color = Color(0xFF666666),
-                fontSize = 14.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
+                text = "\uD83D\uDCC1",
+                fontSize = 20.sp,
+                modifier = Modifier.padding(end = 12.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = name.substringAfterLast("/"),
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                if (name.contains("/")) {
+                    Text(
+                        text = name,
+                        color = Color(0xFF555555),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+            Text(
+                text = "$entryCount",
+                color = Color(0xFF888888),
+                fontSize = 14.sp
+            )
+            Text(
+                text = " >",
+                color = Color(0xFF555555),
+                fontSize = 14.sp
             )
         }
+    }
+}
 
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+@Composable
+fun SettingsToggle(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A)),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            items(filteredEntries) { entry ->
-                EntryCard(entry, showUrl = showUrls)
-            }
+            Text(label, color = Color.White, modifier = Modifier.weight(1f), fontSize = 14.sp)
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color(0xFF4A9EFF),
+                    checkedTrackColor = Color(0xFF1A3A5C)
+                )
+            )
         }
     }
 }
