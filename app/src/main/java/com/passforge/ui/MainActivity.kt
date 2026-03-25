@@ -5,12 +5,15 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,17 +26,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +51,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -53,6 +64,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -81,6 +93,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         repository = (application as PassForgeApplication).repository
+        requestOverlayPermission()
         
         setContent {
             PassForgeTheme {
@@ -97,6 +110,12 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
             data = Uri.parse("package:$packageName")
         })
+    }
+    
+    private fun requestOverlayPermission() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        }
     }
     
     private fun openCredentialSettings() {
@@ -161,7 +180,7 @@ fun MainScreen(
     ) { uri ->
         uri?.let {
             try {
-                val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 context.contentResolver.takePersistableUriPermission(it, takeFlags)
             } catch (e: Exception) {
                 Debug.error("Failed to take persistable URI permission", e)
@@ -257,7 +276,28 @@ fun UnlockedView(
     var showSettings by remember { mutableStateOf(false) }
     var showUrls by remember { mutableStateOf(true) }
     var selectedGroup by remember { mutableStateOf<String?>(null) }
+    var editingEntry by remember { mutableStateOf<KeeEntry?>(null) }
+    var creatingEntry by remember { mutableStateOf(false) }
+    var saveMessage by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    var isSavingEntry by remember { mutableStateOf(false) }
+    var saveProgressText by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    val goBackOneScreen: () -> Unit = {
+        when {
+            creatingEntry -> creatingEntry = false
+            editingEntry != null -> editingEntry = null
+            selectedGroup != null -> selectedGroup = null
+            searchQuery.isNotBlank() -> searchQuery = ""
+            showSettings -> showSettings = false
+            else -> repository.lock()
+        }
+    }
+
+    BackHandler(enabled = true) {
+        goBackOneScreen()
+    }
 
     LaunchedEffect(Unit) {
         showUrls = repository.getShowUrls()
@@ -276,6 +316,7 @@ fun UnlockedView(
                 entry.title.contains(searchQuery, ignoreCase = true) ||
                 entry.username.contains(searchQuery, ignoreCase = true) ||
                 entry.url.contains(searchQuery, ignoreCase = true) ||
+                entry.notes.contains(searchQuery, ignoreCase = true) ||
                 entry.groupPath.contains(searchQuery, ignoreCase = true)
             }
             selectedGroup != null -> groups[selectedGroup] ?: emptyList()
@@ -283,10 +324,31 @@ fun UnlockedView(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
+        var dragAccumulation by remember { mutableStateOf(0f) }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .pointerInput(editingEntry, selectedGroup, searchQuery, showSettings) {
+                    detectHorizontalDragGestures(
+                        onHorizontalDrag = { _, dragAmount ->
+                            if (dragAmount > 0f) {
+                                dragAccumulation += dragAmount
+                            }
+                        },
+                        onDragEnd = {
+                            if (dragAccumulation > 120f) {
+                                goBackOneScreen()
+                            }
+                            dragAccumulation = 0f
+                        },
+                        onDragCancel = {
+                            dragAccumulation = 0f
+                        }
+                    )
+                }
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -353,6 +415,23 @@ fun UnlockedView(
             Spacer(modifier = Modifier.height(4.dp))
         }
 
+        saveError?.let {
+            Text(
+                text = it,
+                color = Color(0xFFCF6679),
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+            )
+        }
+        saveMessage?.let {
+            Text(
+                text = it,
+                color = Color(0xFF4ADE80),
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+            )
+        }
+
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
@@ -390,7 +469,23 @@ fun UnlockedView(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 items(displayEntries) { entry ->
-                    EntryCard(entry, showUrl = showUrls)
+                    EntryCard(
+                        entry, showUrl = showUrls,
+                        onEdit = { editingEntry = it },
+                        onDelete = { toDelete ->
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    repository.deleteEntryAndSave(toDelete)
+                                }
+                                if (result.isSuccess) {
+                                    saveMessage = "Deleted."
+                                    saveError = null
+                                } else {
+                                    saveError = result.exceptionOrNull()?.message ?: "Delete failed"
+                                }
+                            }
+                        }
+                    )
                 }
             }
         } else {
@@ -411,7 +506,98 @@ fun UnlockedView(
             }
         }
     }
-}
+
+        Button(
+            onClick = { creatingEntry = true },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(24.dp)
+                .size(56.dp),
+            shape = CircleShape,
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4A9EFF)),
+            contentPadding = PaddingValues(0.dp)
+        ) {
+            Text("+", fontSize = 24.sp, color = Color.White)
+        }
+    }
+
+        if (creatingEntry) {
+            val blankEntry = KeeEntry(
+                uuid = "",
+                title = "",
+                username = "",
+                password = "",
+                url = "",
+                notes = "",
+                groupPath = selectedGroup ?: ""
+            )
+            EntryEditDialog(
+                entry = blankEntry,
+                isNew = true,
+                groupNames = groups.keys.toList(),
+                errorMessage = saveError,
+                isSaving = isSavingEntry,
+                progressText = saveProgressText,
+                onCancel = { creatingEntry = false; saveError = null },
+                onSave = { newEntry ->
+                    scope.launch {
+                        isSavingEntry = true
+                        saveProgressText = "Creating backup..."
+                        val result = withContext(Dispatchers.IO) {
+                            repository.addEntryAndSave(newEntry)
+                        }
+                        if (result.isSuccess) {
+                            saveError = null
+                            saveMessage = "Entry added."
+                            saveProgressText = null
+                            isSavingEntry = false
+                            creatingEntry = false
+                        } else {
+                            saveError = result.exceptionOrNull()?.message ?: "Save failed"
+                            saveProgressText = null
+                            isSavingEntry = false
+                        }
+                    }
+                }
+            )
+        }
+
+        editingEntry?.let { entry ->
+            EntryEditDialog(
+                entry = entry,
+                groupNames = groups.keys.toList(),
+                errorMessage = saveError,
+                isSaving = isSavingEntry,
+                progressText = saveProgressText,
+                onCancel = { editingEntry = null },
+                onSave = { updated ->
+                    scope.launch {
+                        isSavingEntry = true
+                        saveProgressText = "Creating backup..."
+                        val result = withContext(Dispatchers.IO) {
+                            repository.updateEntryAndSave(updated)
+                        }
+                        if (result.isSuccess) {
+                            saveError = null
+                            val backupPath = result.getOrNull()
+                            saveMessage = if (!backupPath.isNullOrBlank()) {
+                                "Saved. Backup: $backupPath"
+                            } else {
+                                "Saved."
+                            }
+                            saveProgressText = null
+                            editingEntry = null
+                        } else {
+                            saveMessage = null
+                            saveError = result.exceptionOrNull()?.message ?: "Failed to save changes"
+                            saveProgressText = null
+                        }
+                        isSavingEntry = false
+                    }
+                }
+            )
+        }
+    }
 
 @Composable
 fun GroupCard(name: String, entryCount: Int, onClick: () -> Unit) {
@@ -651,13 +837,20 @@ fun LockedView(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun EntryCard(entry: KeeEntry, showUrl: Boolean) {
+fun EntryCard(entry: KeeEntry, showUrl: Boolean, onEdit: (KeeEntry) -> Unit, onDelete: (KeeEntry) -> Unit) {
     var showPassword by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = {},
+                onLongClick = { showDeleteConfirm = true }
+            ),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A)),
         shape = RoundedCornerShape(8.dp)
     ) {
@@ -703,6 +896,14 @@ fun EntryCard(entry: KeeEntry, showUrl: Boolean) {
                         maxLines = 1
                     )
                     Text(
+                        text = "Edit",
+                        color = Color(0xFF4A9EFF),
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clickable { onEdit(entry) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                    Text(
                         text = if (showPassword) "Hide" else "Show",
                         color = Color(0xFF4A9EFF),
                         fontSize = 12.sp,
@@ -722,6 +923,167 @@ fun EntryCard(entry: KeeEntry, showUrl: Boolean) {
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
+                }
+            } else {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Edit",
+                    color = Color(0xFF4A9EFF),
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clickable { onEdit(entry) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Delete Entry") },
+            text = { Text("Delete \"${entry.title.ifEmpty { "(Untitled)" }}\"? This cannot be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    onDelete(entry)
+                }) { Text("Delete", color = Color(0xFFCF6679)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+            },
+            containerColor = Color(0xFF1E1E1E),
+            titleContentColor = Color.White,
+            textContentColor = Color(0xFFAAAAAA)
+        )
+    }
+}
+
+@Composable
+fun EntryEditDialog(
+    entry: KeeEntry,
+    isNew: Boolean = false,
+    groupNames: List<String> = emptyList(),
+    errorMessage: String?,
+    isSaving: Boolean,
+    progressText: String?,
+    onCancel: () -> Unit,
+    onSave: (KeeEntry) -> Unit
+) {
+    var title by remember(entry.uuid) { mutableStateOf(entry.title) }
+    var username by remember(entry.uuid) { mutableStateOf(entry.username) }
+    var password by remember(entry.uuid) { mutableStateOf(entry.password) }
+    var url by remember(entry.uuid) { mutableStateOf(entry.url) }
+    var notes by remember(entry.uuid) { mutableStateOf(entry.notes) }
+    var groupPath by remember(entry.uuid) { mutableStateOf(entry.groupPath) }
+    var groupExpanded by remember { mutableStateOf(false) }
+    var customGroup by remember { mutableStateOf(false) }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = {},
+        properties = androidx.compose.ui.window.DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false)
+    ) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 560.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF121212)),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(if (isNew) "Add Password" else "Edit Entry", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+
+                OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("URL") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notes") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
+                if (groupNames.isNotEmpty() && !customGroup) {
+                    Box {
+                        OutlinedTextField(
+                            value = groupPath.ifEmpty { "(Select Group)" },
+                            onValueChange = {},
+                            label = { Text("Group") },
+                            readOnly = true,
+                            modifier = Modifier.fillMaxWidth().clickable { groupExpanded = true },
+                            trailingIcon = {
+                                Text(if (groupExpanded) "^" else "v", color = Color(0xFF888888), modifier = Modifier.clickable { groupExpanded = !groupExpanded })
+                            }
+                        )
+                        DropdownMenu(expanded = groupExpanded, onDismissRequest = { groupExpanded = false }) {
+                            groupNames.forEach { name ->
+                                DropdownMenuItem(
+                                    text = { Text(name) },
+                                    onClick = { groupPath = if (name == "Ungrouped") "" else name; groupExpanded = false }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("+ New Group", color = Color(0xFF4A9EFF)) },
+                                onClick = { customGroup = true; groupPath = ""; groupExpanded = false }
+                            )
+                        }
+                    }
+                } else {
+                    OutlinedTextField(value = groupPath, onValueChange = { groupPath = it }, label = { Text("Group (new)") }, modifier = Modifier.fillMaxWidth())
+                    if (groupNames.isNotEmpty()) {
+                        TextButton(onClick = { customGroup = false }) { Text("Select existing group", color = Color(0xFF4A9EFF), fontSize = 12.sp) }
+                    }
+                }
+
+                if (isSaving) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color(0xFF4A9EFF)
+                        )
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text(
+                            text = progressText ?: "Saving...",
+                            color = Color(0xFFAAAAAA),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        color = Color(0xFFCF6679),
+                        fontSize = 12.sp
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onCancel, enabled = !isSaving) { Text("Cancel") }
+                    Button(
+                        enabled = !isSaving,
+                        onClick = {
+                            onSave(
+                                entry.copy(
+                                    title = title,
+                                    username = username,
+                                    password = password,
+                                    url = url,
+                                    notes = notes,
+                                    groupPath = groupPath
+                                )
+                            )
+                        }
+                    ) {
+                        Text(if (isSaving) "Saving..." else "Save")
+                    }
                 }
             }
         }

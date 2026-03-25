@@ -1,10 +1,18 @@
 package com.passforge.ui
 
 import android.app.Activity
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.service.autofill.Dataset
+import android.service.autofill.FillResponse
+import android.view.autofill.AutofillId
+import android.view.autofill.AutofillManager
+import android.view.autofill.AutofillValue
+import android.widget.RemoteViews
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import com.passforge.util.Debug
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,6 +60,9 @@ class UnlockActivity : ComponentActivity() {
         const val EXTRA_PACKAGE_NAME = "package_name"
         const val EXTRA_IS_AUTOFILL_REQUEST = "is_autofill"
         const val EXTRA_IS_CREDENTIAL_REQUEST = "is_credential"
+        const val EXTRA_WEB_DOMAIN = "web_domain"
+        const val EXTRA_USERNAME_IDS = "username_ids"
+        const val EXTRA_PASSWORD_IDS = "password_ids"
     }
     
     private lateinit var repository: KeePassRepository
@@ -61,13 +72,34 @@ class UnlockActivity : ComponentActivity() {
         repository = (application as PassForgeApplication).repository
         
         val packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: ""
+        val isAutofill = intent.getBooleanExtra(EXTRA_IS_AUTOFILL_REQUEST, false)
+        val webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN)
+        val usernameIds = intent.getParcelableArrayExtra(EXTRA_USERNAME_IDS)
+            ?.filterIsInstance<AutofillId>() ?: emptyList()
+        val passwordIds = intent.getParcelableArrayExtra(EXTRA_PASSWORD_IDS)
+            ?.filterIsInstance<AutofillId>() ?: emptyList()
         
         setContent {
             PassForgeTheme {
                 UnlockScreen(
                     repository = repository,
                     onUnlocked = {
-                        setResult(Activity.RESULT_OK)
+                        if (isAutofill && (usernameIds.isNotEmpty() || passwordIds.isNotEmpty())) {
+                            Debug.log("UnlockActivity: onUnlocked, building autofill result")
+                            val resultIntent = buildAutofillResult(
+                                webDomain, packageName, usernameIds, passwordIds
+                            )
+                            if (resultIntent != null) {
+                                Debug.log("UnlockActivity: setting RESULT_OK with autofill data")
+                                setResult(Activity.RESULT_OK, resultIntent)
+                            } else {
+                                Debug.log("UnlockActivity: no matching entries, setting RESULT_OK without data")
+                                setResult(Activity.RESULT_OK)
+                            }
+                        } else {
+                            Debug.log("UnlockActivity: onUnlocked, not autofill request")
+                            setResult(Activity.RESULT_OK)
+                        }
                         finish()
                     },
                     onCancel = {
@@ -76,6 +108,45 @@ class UnlockActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+    
+    private fun buildAutofillResult(
+        webDomain: String?,
+        packageName: String,
+        usernameIds: List<AutofillId>,
+        passwordIds: List<AutofillId>
+    ): Intent? {
+        Debug.log("buildAutofillResult: webDomain=$webDomain, packageName=$packageName, usernameIds=${usernameIds.size}, passwordIds=${passwordIds.size}")
+        
+        val entries = if (webDomain != null) {
+            repository.findEntriesForDomain(webDomain)
+        } else {
+            repository.findEntriesForPackage(packageName)
+        }
+        
+        Debug.log("buildAutofillResult: found ${entries.size} entries")
+        
+        if (entries.isEmpty()) return null
+        
+        val entry = entries.first()
+        Debug.log("buildAutofillResult: adding entry '${entry.title}' user='${entry.username}'")
+        
+        val presentation = RemoteViews(applicationContext.packageName, android.R.layout.simple_list_item_2).apply {
+            setTextViewText(android.R.id.text1, entry.title)
+            setTextViewText(android.R.id.text2, entry.username)
+        }
+        val builder = Dataset.Builder(presentation)
+        for (id in usernameIds) {
+            builder.setValue(id, AutofillValue.forText(entry.username))
+        }
+        for (id in passwordIds) {
+            builder.setValue(id, AutofillValue.forText(entry.password))
+        }
+        
+        Debug.log("buildAutofillResult: returning Dataset directly")
+        return Intent().apply {
+            putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, builder.build())
         }
     }
 }

@@ -10,15 +10,27 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import app.keemobile.kotpass.database.KeePassDatabase
+import app.keemobile.kotpass.database.Credentials
 import app.keemobile.kotpass.database.decode
+import app.keemobile.kotpass.database.encode
+import app.keemobile.kotpass.database.modifiers.modifyEntry
+import app.keemobile.kotpass.database.modifiers.modifyGroup
+import app.keemobile.kotpass.database.modifiers.removeEntry
 import app.keemobile.kotpass.models.Entry
+import app.keemobile.kotpass.models.EntryFields
+import app.keemobile.kotpass.models.EntryValue
+import app.keemobile.kotpass.cryptography.EncryptedValue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import com.passforge.util.Debug
 
@@ -30,6 +42,7 @@ class KeePassRepository(private val context: Context) {
     val state: StateFlow<DatabaseState> = _state
     
     private var database: KeePassDatabase? = null
+    private var credentials: Credentials? = null
     
     companion object {
         private val DATABASE_URI_KEY = stringPreferencesKey("database_uri")
@@ -120,11 +133,12 @@ class KeePassRepository(private val context: Context) {
     fun unlock(inputStream: InputStream, password: String): Result<Unit> {
         return try {
             Debug.log("unlock: creating credentials")
-            val credentials = app.keemobile.kotpass.database.Credentials.from(
+            val dbCredentials = app.keemobile.kotpass.database.Credentials.from(
                 passphrase = app.keemobile.kotpass.cryptography.EncryptedValue.fromString(password)
             )
             Debug.log("unlock: decoding database (this may take a while for Argon2 key derivation)")
-            database = KeePassDatabase.decode(inputStream, credentials)
+            database = KeePassDatabase.decode(inputStream, dbCredentials)
+            credentials = dbCredentials
             Debug.log("unlock: database decoded, extracting entries")
             val entries = extractEntries(database!!)
             Debug.log("unlock: extracted ${entries.size} entries")
@@ -316,6 +330,7 @@ class KeePassRepository(private val context: Context) {
     
     fun lock() {
         database = null
+        credentials = null
         _state.value = _state.value.copy(isUnlocked = false, entries = emptyList())
     }
     
@@ -362,5 +377,333 @@ class KeePassRepository(private val context: Context) {
                 entry.url.contains(term, ignoreCase = true)
             }
         }
+    }
+
+    suspend fun updateEntryAndSave(updatedEntry: KeeEntry): Result<String?> {
+        val currentState = _state.value
+        val index = currentState.entries.indexOfFirst { it.uuid == updatedEntry.uuid }
+        if (index < 0) {
+            return Result.failure(IllegalArgumentException("Entry not found"))
+        }
+        val originalEntry = currentState.entries[index]
+
+        val updatedEntries = currentState.entries.toMutableList().also { it[index] = updatedEntry }
+        _state.value = currentState.copy(entries = updatedEntries)
+
+        val uriString = currentState.databasePath
+            ?: return Result.failure(IllegalStateException("No open database path"))
+        val dbType = getSavedDatabaseType()
+        val uri = Uri.parse(uriString)
+
+        return when (dbType) {
+            DatabaseType.CSV -> {
+                val backupResult = createBackup(uri)
+                if (backupResult.isFailure) {
+                    return Result.failure(backupResult.exceptionOrNull() ?: Exception("Backup failed"))
+                }
+                val saveResult = saveCsvToUri(uri, updatedEntries)
+                if (saveResult.isFailure) {
+                    return Result.failure(saveResult.exceptionOrNull() ?: Exception("Save failed"))
+                }
+                Result.success(backupResult.getOrNull())
+            }
+            DatabaseType.KDBX -> {
+                if (updatedEntry.groupPath != originalEntry.groupPath) {
+                    return Result.failure(UnsupportedOperationException("Changing group is not supported yet for .kdbx"))
+                }
+                val backupResult = createBackup(uri)
+                if (backupResult.isFailure) {
+                    return Result.failure(backupResult.exceptionOrNull() ?: Exception("Backup failed"))
+                }
+                val saveResult = saveKdbxEntryToUri(uri, updatedEntry)
+                if (saveResult.isFailure) {
+                    return Result.failure(saveResult.exceptionOrNull() ?: Exception("Save failed"))
+                }
+                Result.success(backupResult.getOrNull())
+            }
+        }
+    }
+
+    suspend fun addEntryAndSave(newEntry: KeeEntry): Result<String?> {
+        val currentState = _state.value
+        val uriString = currentState.databasePath
+            ?: return Result.failure(IllegalStateException("No open database path"))
+        val dbType = getSavedDatabaseType()
+        val uri = Uri.parse(uriString)
+
+        val entryWithUuid = if (newEntry.uuid.isBlank()) {
+            newEntry.copy(uuid = UUID.randomUUID().toString())
+        } else newEntry
+
+        val updatedEntries = currentState.entries + entryWithUuid
+        _state.value = currentState.copy(entries = updatedEntries)
+
+        return when (dbType) {
+            DatabaseType.CSV -> {
+                val backupResult = createBackup(uri)
+                if (backupResult.isFailure) {
+                    return Result.failure(backupResult.exceptionOrNull() ?: Exception("Backup failed"))
+                }
+                val saveResult = saveCsvToUri(uri, updatedEntries)
+                if (saveResult.isFailure) {
+                    _state.value = currentState
+                    return Result.failure(saveResult.exceptionOrNull() ?: Exception("Save failed"))
+                }
+                Result.success(backupResult.getOrNull())
+            }
+            DatabaseType.KDBX -> {
+                val backupResult = createBackup(uri)
+                if (backupResult.isFailure) {
+                    return Result.failure(backupResult.exceptionOrNull() ?: Exception("Backup failed"))
+                }
+                val saveResult = addKdbxEntry(uri, entryWithUuid)
+                if (saveResult.isFailure) {
+                    _state.value = currentState
+                    return Result.failure(saveResult.exceptionOrNull() ?: Exception("Save failed"))
+                }
+                Result.success(backupResult.getOrNull())
+            }
+        }
+    }
+
+    private fun addKdbxEntry(uri: Uri, newEntry: KeeEntry): Result<Unit> {
+        return try {
+            val currentDb = database ?: return Result.failure(Exception("Database is not loaded"))
+            val currentCredentials = credentials ?: return Result.failure(Exception("Database credentials are unavailable"))
+
+            val targetGroupUuid = findGroupUuidByPath(currentDb.content.group, currentDb.content.group.name, newEntry.groupPath)
+                ?: currentDb.content.group.uuid
+
+            val entryFields = EntryFields(mapOf(
+                "Title" to EntryValue.Plain(newEntry.title),
+                "UserName" to EntryValue.Plain(newEntry.username),
+                "Password" to EntryValue.Encrypted(EncryptedValue.fromString(newEntry.password)),
+                "URL" to EntryValue.Plain(newEntry.url),
+                "Notes" to EntryValue.Plain(newEntry.notes)
+            ))
+
+            val kdbxEntry = Entry(
+                uuid = UUID.fromString(newEntry.uuid),
+                fields = entryFields
+            )
+
+            val modifiedDb = currentDb.modifyGroup(targetGroupUuid) {
+                copy(entries = entries + kdbxEntry)
+            }
+
+            val output = context.contentResolver.openOutputStream(uri, "w")
+                ?: return Result.failure(Exception("Cannot open destination for saving"))
+            output.use { stream ->
+                modifiedDb.encode(stream)
+            }
+
+            val reloaded = context.contentResolver.openInputStream(uri)
+                ?: return Result.failure(Exception("Saved but failed to reopen database"))
+            reloaded.use { stream ->
+                database = KeePassDatabase.decode(stream, currentCredentials)
+            }
+            _state.value = _state.value.copy(entries = extractEntries(database!!))
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Debug.error("addKdbxEntry: save failed", e)
+            Result.failure(e)
+        }
+    }
+
+    private fun findGroupUuidByPath(group: app.keemobile.kotpass.models.Group, currentPath: String, targetPath: String): UUID? {
+        if (currentPath == targetPath) return group.uuid
+        for (child in group.groups) {
+            val childPath = if (currentPath.isEmpty()) child.name else "$currentPath/${child.name}"
+            val found = findGroupUuidByPath(child, childPath, targetPath)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    suspend fun deleteEntryAndSave(entry: KeeEntry): Result<String?> {
+        val currentState = _state.value
+        val uriString = currentState.databasePath
+            ?: return Result.failure(IllegalStateException("No open database path"))
+        val dbType = getSavedDatabaseType()
+        val uri = Uri.parse(uriString)
+
+        val updatedEntries = currentState.entries.filter { it.uuid != entry.uuid }
+        if (updatedEntries.size == currentState.entries.size) {
+            return Result.failure(IllegalArgumentException("Entry not found"))
+        }
+
+        val backupResult = createBackup(uri)
+        if (backupResult.isFailure) {
+            return Result.failure(backupResult.exceptionOrNull() ?: Exception("Backup failed"))
+        }
+
+        return when (dbType) {
+            DatabaseType.CSV -> {
+                val saveResult = saveCsvToUri(uri, updatedEntries)
+                if (saveResult.isFailure) {
+                    return Result.failure(saveResult.exceptionOrNull() ?: Exception("Save failed"))
+                }
+                _state.value = currentState.copy(entries = updatedEntries)
+                Result.success(backupResult.getOrNull())
+            }
+            DatabaseType.KDBX -> {
+                try {
+                    val currentDb = database ?: return Result.failure(Exception("Database is not loaded"))
+                    val currentCredentials = credentials ?: return Result.failure(Exception("Credentials unavailable"))
+                    val entryUuid = UUID.fromString(entry.uuid)
+                    val modifiedDb = currentDb.removeEntry(entryUuid)
+                    val output = context.contentResolver.openOutputStream(uri, "w")
+                        ?: return Result.failure(Exception("Cannot open destination for saving"))
+                    output.use { stream -> modifiedDb.encode(stream) }
+                    val reloaded = context.contentResolver.openInputStream(uri)
+                        ?: return Result.failure(Exception("Saved but failed to reopen database"))
+                    reloaded.use { stream ->
+                        database = KeePassDatabase.decode(stream, currentCredentials)
+                    }
+                    _state.value = _state.value.copy(entries = extractEntries(database!!))
+                    Result.success(backupResult.getOrNull())
+                } catch (e: Exception) {
+                    Debug.error("deleteEntryAndSave: failed", e)
+                    Result.failure(e)
+                }
+            }
+        }
+    }
+
+    private fun saveKdbxEntryToUri(uri: Uri, updatedEntry: KeeEntry): Result<Unit> {
+        return try {
+            val currentDb = database ?: return Result.failure(Exception("Database is not loaded"))
+            val currentCredentials = credentials ?: return Result.failure(Exception("Database credentials are unavailable"))
+            val entryUuid = try {
+                UUID.fromString(updatedEntry.uuid)
+            } catch (e: Exception) {
+                return Result.failure(Exception("Invalid entry UUID"))
+            }
+
+            val modifiedDb = currentDb.modifyEntry(entryUuid) {
+                copy(fields = buildUpdatedKdbxFields(fields, updatedEntry))
+            }
+
+            val output = context.contentResolver.openOutputStream(uri, "w")
+                ?: return Result.failure(Exception("Cannot open destination for saving"))
+            output.use { stream ->
+                modifiedDb.encode(stream)
+            }
+
+            val reloaded = context.contentResolver.openInputStream(uri)
+                ?: return Result.failure(Exception("Saved but failed to reopen database"))
+            reloaded.use { stream ->
+                database = KeePassDatabase.decode(stream, currentCredentials)
+            }
+            _state.value = _state.value.copy(entries = extractEntries(database!!))
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Debug.error("saveKdbxEntryToUri: save failed", e)
+            Result.failure(e)
+        }
+    }
+
+    private fun buildUpdatedKdbxFields(fields: EntryFields, updated: KeeEntry): EntryFields {
+        var out = fields
+        out = setKdbxField(out, listOf("Title"), updated.title)
+        out = setKdbxField(out, listOf("UserName", "Username"), updated.username)
+        out = setKdbxField(out, listOf("Password"), updated.password, forceEncrypted = true)
+        out = setKdbxField(out, listOf("URL", "Url"), updated.url)
+        out = setKdbxField(out, listOf("Notes"), updated.notes)
+        return out
+    }
+
+    private fun setKdbxField(
+        fields: EntryFields,
+        candidateKeys: List<String>,
+        value: String,
+        forceEncrypted: Boolean = false
+    ): EntryFields {
+        val exactKey = candidateKeys.firstOrNull { fields.containsKey(it) }
+        val key = exactKey ?: fields.keys.firstOrNull { existing ->
+            candidateKeys.any { it.equals(existing, ignoreCase = true) }
+        } ?: candidateKeys.first()
+
+        val existingValue = fields[key]
+        val newValue = when {
+            forceEncrypted -> EntryValue.Encrypted(EncryptedValue.fromString(value))
+            existingValue is EntryValue.Encrypted -> EntryValue.Encrypted(EncryptedValue.fromString(value))
+            else -> EntryValue.Plain(value)
+        }
+        return fields + (key to newValue)
+    }
+
+    private fun createBackup(uri: Uri): Result<String> {
+        return try {
+            val backupDir = File(context.filesDir, "backups")
+            if (!backupDir.exists()) {
+                backupDir.mkdirs()
+            }
+            val sourceName = (getDisplayName(uri) ?: "database").replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val backupFile = File(backupDir, "${sourceName}.${stamp}.bak")
+
+            val input = context.contentResolver.openInputStream(uri)
+                ?: return Result.failure(Exception("Cannot open source for backup"))
+            input.use { inStream ->
+                backupFile.outputStream().use { outStream ->
+                    inStream.copyTo(outStream)
+                }
+            }
+            trimBackups(backupDir, sourceName, keep = 3)
+            Result.success(backupFile.absolutePath)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun trimBackups(backupDir: File, sourceName: String, keep: Int) {
+        val backups = backupDir.listFiles { file ->
+            file.isFile && file.name.startsWith("$sourceName.") && file.name.endsWith(".bak")
+        }?.sortedByDescending { it.lastModified() } ?: return
+
+        backups.drop(keep).forEach { old ->
+            try {
+                old.delete()
+            } catch (_: Exception) {
+                // ignore cleanup failures
+            }
+        }
+    }
+
+    private fun saveCsvToUri(uri: Uri, entries: List<KeeEntry>): Result<Unit> {
+        return try {
+            Debug.log("saveCsvToUri: writing ${entries.size} entries to $uri")
+            val output = context.contentResolver.openOutputStream(uri, "wt")
+                ?: return Result.failure(Exception("Cannot open destination for saving"))
+            output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write("title,username,password,url,notes,group")
+                writer.newLine()
+                for (entry in entries) {
+                    val row = listOf(
+                        entry.title,
+                        entry.username,
+                        entry.password,
+                        entry.url,
+                        entry.notes,
+                        entry.groupPath
+                    ).joinToString(",") { escapeCsv(it) }
+                    writer.write(row)
+                    writer.newLine()
+                }
+            }
+            Debug.log("saveCsvToUri: save success")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Debug.error("saveCsvToUri: save failed", e)
+            Result.failure(e)
+        }
+    }
+
+    private fun escapeCsv(value: String): String {
+        if (!value.contains(',') && !value.contains('"') && !value.contains('\n') && !value.contains('\r')) {
+            return value
+        }
+        return "\"${value.replace("\"", "\"\"")}\""
     }
 }

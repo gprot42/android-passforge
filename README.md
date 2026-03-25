@@ -75,11 +75,26 @@ Both services share the same password store and require no extra user interactio
    - Or: **Settings** → **Passwords & autofill** → **Autofill service**
 3. Select **PassForge**
 
+### Enable Display Over Other Apps
+
+PassForge needs the "Display over other apps" permission to show autofill suggestion popups above other apps. On first launch, PassForge will automatically prompt you to grant this permission.
+
+If you skipped it:
+1. Open Android **Settings**
+2. Go to **Apps** → **PassForge** → **Display over other apps**
+3. Toggle **Allow**
+
+Without this permission, the autofill popup may not appear when you tap into login fields.
+
 ### Browser Setup (Brave, Chrome, Firefox)
 
 After enabling PassForge as a provider:
 
-1. **Brave/Chrome**: Navigate to a login page → tap username/password field → PassForge suggestions appear above keyboard
+1. **Brave (required setting change)**:
+   - Open **Brave Settings** → **Passwords and autofill**
+   - Set Brave to use the **other/system autofill service** (not Brave's built-in password manager)
+   - On login pages, tap and **hold** the email/username field, then tap **Autofill** to open PassForge suggestions
+2. **Chrome**: Navigate to a login page → tap username/password field → PassForge suggestions appear above keyboard
 2. **Firefox**: May require enabling autofill in Firefox settings: Menu → Settings → Logins and passwords → Autofill
 3. If no suggestions appear, ensure the database is **unlocked** in PassForge app first
 
@@ -87,6 +102,38 @@ After enabling PassForge as a provider:
 - If credentials don't appear, open PassForge and verify "Unlocked X entries" is shown
 - Some apps require Autofill Service; others work with Credential Manager only
 - Try enabling both services for maximum compatibility
+
+### Known Limitations
+
+**Brave Browser — autofill may not insert credentials on some sites:**
+
+PassForge correctly detects login pages, matches stored credentials, and returns them to the Android system. However, in Brave, selecting an autofill suggestion may leave the field empty — the value is never inserted into the page.
+
+This happens because Brave still uses Android's older **compatibility mode** for third-party autofill. In compatibility mode, the browser renders web content in a WebView and relies on Android's `setValue()` API to push text into input fields. Modern login pages (React, Angular, single-page apps) use JavaScript-controlled inputs that intercept or ignore this API call, so the field stays blank even though PassForge returned the correct data.
+
+**Why Chrome works better:**
+
+Starting with Chrome 131 (late 2024), Google added **native third-party autofill support** directly into Chrome's rendering engine. Instead of relying on the Android framework to inject values into the WebView from the outside, Chrome's native integration fills form fields from within the browser process itself — the same way Chrome fills its own saved passwords. This means JavaScript-controlled inputs, shadow DOM fields, and SPA login forms all work correctly because the fill happens at the browser level, not the Android platform level.
+
+To enable this in Chrome: **Chrome Settings → Autofill Services → Autofill using another service → select PassForge**.
+
+Brave adopted the same "use another service" setting but has not yet implemented Chrome's native fill path, so it falls back to the unreliable compatibility mode. This is a [known issue across third-party autofill providers](https://www.reddit.com/r/Bitwarden/comments/1nt1huh/the_autofill_feature_in_brave_for_android_is/) (Bitwarden, 1Password, etc.), not specific to PassForge.
+
+**Workarounds for Brave:**
+1. **Use Chrome** for sites where autofill insertion fails in Brave
+2. **Force-stop Brave** and reopen it — this can temporarily fix insertion failures
+3. **Copy-paste**: Open PassForge, find the entry, and copy username/password to clipboard
+4. **Use native apps**: Native Android apps use standard text fields and work reliably with both Autofill and Credential Manager
+
+### Vanadium and Discord (tested behavior)
+
+- **Vanadium**: Autofill works using Android's context menu flow:
+  1. Tap and hold in username/password field
+  2. Tap **Autofill**
+  3. If prompted, tap **Unlock PassForge**
+  4. Credentials are filled after successful unlock
+- **Discord app**: If you see **Unlock PassForge**, unlock and PassForge fills username/password directly.
+- If a field does not fill on first attempt, tap the field again and repeat **Autofill**.
 
 ## CSV Format
 
