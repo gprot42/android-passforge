@@ -52,7 +52,9 @@ import androidx.compose.ui.unit.sp
 import com.passforge.PassForgeApplication
 import com.passforge.data.KeePassRepository
 import com.passforge.data.KeePassRepository.DatabaseType
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class UnlockActivity : ComponentActivity() {
     
@@ -237,10 +239,14 @@ fun UnlockScreen(
                         ),
                         keyboardActions = KeyboardActions(
                             onDone = {
+                                if (isLoading) return@KeyboardActions
                                 scope.launch {
                                     isLoading = true
+                                    error = null
                                     databaseUri?.let { uri ->
-                                        val result = repository.unlockWithUri(uri, password)
+                                        val result = withContext(Dispatchers.IO) {
+                                            repository.unlockWithUri(uri, password)
+                                        }
                                         isLoading = false
                                         if (result.isSuccess) {
                                             onUnlocked()
@@ -268,10 +274,14 @@ fun UnlockScreen(
                     
                     Button(
                         onClick = {
+                            if (isLoading) return@Button
                             scope.launch {
                                 isLoading = true
+                                error = null
                                 databaseUri?.let { uri ->
-                                    val result = repository.unlockWithUri(uri, password)
+                                    val result = withContext(Dispatchers.IO) {
+                                        repository.unlockWithUri(uri, password)
+                                    }
                                     isLoading = false
                                     if (result.isSuccess) {
                                         onUnlocked()

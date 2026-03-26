@@ -137,7 +137,7 @@ class PassForgeAutofillService : AutofillService() {
 
         val responseBuilder = FillResponse.Builder()
 
-        for (entry in entries.take(5)) {
+        for ((index, entry) in entries.take(5).withIndex()) {
             Debug.log("onFillRequest: adding entry title='${entry.title}', user='${entry.username}'")
 
             val presentation = RemoteViews(applicationContext.packageName, android.R.layout.simple_list_item_2).apply {
@@ -145,17 +145,28 @@ class PassForgeAutofillService : AutofillService() {
                 setTextViewText(android.R.id.text2, entry.username)
             }
 
+            val authIntent = AutofillAuthActivity.createIntent(
+                this, entry, usernameIds, passwordIds
+            )
+            val pendingIntent = PendingIntent.getActivity(
+                this,
+                index,
+                authIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+
             val builder = Dataset.Builder(presentation)
             for (id in usernameIds) {
-                builder.setValue(id, AutofillValue.forText(entry.username))
+                builder.setValue(id, AutofillValue.forText("placeholder"))
             }
             for (id in passwordIds) {
-                builder.setValue(id, AutofillValue.forText(entry.password))
+                builder.setValue(id, AutofillValue.forText("placeholder"))
             }
+            builder.setAuthentication(pendingIntent.intentSender)
             responseBuilder.addDataset(builder.build())
         }
 
-        Debug.log("onFillRequest: returning ${entries.take(5).size} datasets (direct fill)")
+        Debug.log("onFillRequest: returning ${entries.take(5).size} datasets with auth")
         callback.onSuccess(responseBuilder.build())
     }
     
