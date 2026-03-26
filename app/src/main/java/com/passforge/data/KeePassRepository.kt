@@ -335,15 +335,12 @@ class KeePassRepository(private val context: Context) {
     }
     
     fun findEntriesForDomain(domain: String): List<KeeEntry> {
-        val normalizedDomain = domain.lowercase().removePrefix("www.")
+        val normalizedDomain = domain.lowercase().removePrefix("www.").trimEnd('/')
+
         val baseDomain = extractBaseDomain(normalizedDomain)
 
         return _state.value.entries.filter { entry ->
-            val entryDomain = try {
-                Uri.parse(entry.url).host?.lowercase()?.removePrefix("www.") ?: ""
-            } catch (_: Exception) {
-                entry.url.lowercase()
-            }
+            val entryDomain = extractDomainFromUrl(entry.url)
             if (entryDomain.isEmpty()) return@filter false
 
             val entryBase = extractBaseDomain(entryDomain)
@@ -352,6 +349,20 @@ class KeePassRepository(private val context: Context) {
             normalizedDomain.endsWith(".$entryDomain") ||
             entryDomain.endsWith(".$normalizedDomain") ||
             (baseDomain.isNotEmpty() && entryBase == baseDomain)
+        }
+    }
+
+    private fun extractDomainFromUrl(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return ""
+        val withScheme = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+        return try {
+            Uri.parse(withScheme).host?.lowercase()?.removePrefix("www.")?.trimEnd('/') ?: ""
+        } catch (_: Exception) {
+            trimmed.lowercase()
+                .removePrefix("http://").removePrefix("https://")
+                .removePrefix("www.")
+                .split("/").firstOrNull()?.trimEnd('/') ?: ""
         }
     }
 

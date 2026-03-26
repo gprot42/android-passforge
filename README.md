@@ -135,6 +135,19 @@ Brave adopted the same "use another service" setting but has not yet implemented
 - **Discord app**: If you see **Unlock PassForge**, unlock and PassForge fills username/password directly.
 - If a field does not fill on first attempt, tap the field again and repeat **Autofill**.
 
+### Domain matching behavior (URL field flexibility)
+
+PassForge normalizes entry URLs before matching against browser `webDomain`, so matching is not strict on scheme, trailing slash, or `www` prefix.
+
+For `webDomain=swiss.miles-and-more.com`, all of these entry URL values match:
+
+- `swiss.miles-and-more.com` (no scheme)
+- `http://swiss.miles-and-more.com`
+- `https://swiss.miles-and-more.com/` (trailing slash)
+- `www.swiss.miles-and-more.com`
+
+This means there is no hard dependency on storing `http://` or `https://` in the KeePass URL field.
+
 ## CSV Format
 
 Supports standard KeePass CSV exports with headers:
