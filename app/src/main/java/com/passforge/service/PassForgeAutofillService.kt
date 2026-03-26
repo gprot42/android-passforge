@@ -66,25 +66,28 @@ class PassForgeAutofillService : AutofillService() {
             "onFillRequest: detected fields usernameId=${parsedFields.usernameId != null}, passwordId=${parsedFields.passwordId != null}"
         )
         
+        val usernameIds = parsedFields.usernameCandidateIds.plus(listOfNotNull(parsedFields.usernameId)).distinct()
+        val passwordIds = parsedFields.passwordCandidateIds.plus(listOfNotNull(parsedFields.passwordId)).distinct()
+
         if (!repository.state.value.isUnlocked) {
-            val usernameIds = parsedFields.usernameCandidateIds.plus(listOfNotNull(parsedFields.usernameId)).distinct()
-            val passwordIds = parsedFields.passwordCandidateIds.plus(listOfNotNull(parsedFields.passwordId)).distinct()
             val allIds = (usernameIds + passwordIds).distinct()
             if (allIds.isEmpty()) {
                 callback.onSuccess(null)
                 return
             }
 
+            val reqCode = System.currentTimeMillis().toInt()
             val unlockIntent = Intent(this, UnlockActivity::class.java).apply {
                 putExtra(UnlockActivity.EXTRA_PACKAGE_NAME, packageName)
                 putExtra(UnlockActivity.EXTRA_IS_AUTOFILL_REQUEST, true)
                 putExtra(UnlockActivity.EXTRA_WEB_DOMAIN, webDomain)
                 putExtra(UnlockActivity.EXTRA_USERNAME_IDS, usernameIds.toTypedArray())
                 putExtra(UnlockActivity.EXTRA_PASSWORD_IDS, passwordIds.toTypedArray())
+                data = android.net.Uri.parse("passforge://autofill/$reqCode")
             }
             val pendingIntent = PendingIntent.getActivity(
                 this,
-                0,
+                reqCode,
                 unlockIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
             )
@@ -132,41 +135,47 @@ class PassForgeAutofillService : AutofillService() {
             return
         }
 
-        val usernameIds = parsedFields.usernameCandidateIds.plus(listOfNotNull(parsedFields.usernameId)).distinct()
-        val passwordIds = parsedFields.passwordCandidateIds.plus(listOfNotNull(parsedFields.passwordId)).distinct()
-
         val responseBuilder = FillResponse.Builder()
 
-        for ((index, entry) in entries.take(5).withIndex()) {
-            Debug.log("onFillRequest: adding entry title='${entry.title}', user='${entry.username}'")
+        val reqCode = System.currentTimeMillis().toInt()
+        val unlockIntent = Intent(this, UnlockActivity::class.java).apply {
+            putExtra(UnlockActivity.EXTRA_PACKAGE_NAME, packageName)
+            putExtra(UnlockActivity.EXTRA_IS_AUTOFILL_REQUEST, true)
+            putExtra(UnlockActivity.EXTRA_WEB_DOMAIN, webDomain)
+            putExtra(UnlockActivity.EXTRA_USERNAME_IDS, usernameIds.toTypedArray())
+            putExtra(UnlockActivity.EXTRA_PASSWORD_IDS, passwordIds.toTypedArray())
+            data = android.net.Uri.parse("passforge://autofill/$reqCode")
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            reqCode,
+            unlockIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
 
-            val presentation = RemoteViews(applicationContext.packageName, android.R.layout.simple_list_item_2).apply {
-                setTextViewText(android.R.id.text1, entry.title)
-                setTextViewText(android.R.id.text2, entry.username)
-            }
+        val bestEntry = entries.first()
+        Debug.log("onFillRequest: adding entry title='${bestEntry.title}', user='${bestEntry.username}'")
 
-            val authIntent = AutofillAuthActivity.createIntent(
-                this, entry, usernameIds, passwordIds
-            )
-            val pendingIntent = PendingIntent.getActivity(
-                this,
-                index,
-                authIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            )
-
-            val builder = Dataset.Builder(presentation)
-            for (id in usernameIds) {
-                builder.setValue(id, AutofillValue.forText("placeholder"))
-            }
-            for (id in passwordIds) {
-                builder.setValue(id, AutofillValue.forText("placeholder"))
-            }
-            builder.setAuthentication(pendingIntent.intentSender)
-            responseBuilder.addDataset(builder.build())
+        val shortTitle = if (bestEntry.username.isNotEmpty()) {
+            "PassForge: ${bestEntry.username}"
+        } else {
+            "PassForge: ${bestEntry.title.take(30)}"
+        }
+        val presentation = RemoteViews(applicationContext.packageName, android.R.layout.simple_list_item_1).apply {
+            setTextViewText(android.R.id.text1, shortTitle)
         }
 
-        Debug.log("onFillRequest: returning ${entries.take(5).size} datasets with auth")
+        val builder = Dataset.Builder(presentation)
+        for (id in usernameIds) {
+            builder.setValue(id, AutofillValue.forText("placeholder"))
+        }
+        for (id in passwordIds) {
+            builder.setValue(id, AutofillValue.forText("placeholder"))
+        }
+        builder.setAuthentication(pendingIntent.intentSender)
+        responseBuilder.addDataset(builder.build())
+
+        Debug.log("onFillRequest: returning 1 dataset with UnlockActivity auth")
         callback.onSuccess(responseBuilder.build())
     }
     
@@ -275,6 +284,12 @@ class PassForgeAutofillService : AutofillService() {
                 }
                 val score = scoreHints(hints)
                 when {
+                    hints.any { it.contains("password", ignoreCase = true) } -> {
+                        if (score > 0) {
+                            passwordCandidates[id] = maxOf(passwordCandidates[id] ?: 0, score + 20)
+                        }
+                        if (passwordId == null) passwordId = id
+                    }
                     hints.any { it.contains("username", ignoreCase = true) || 
                                 it.contains("email", ignoreCase = true) ||
                                 it.contains("login", ignoreCase = true) } -> {
@@ -282,12 +297,6 @@ class PassForgeAutofillService : AutofillService() {
                             usernameCandidates[id] = maxOf(usernameCandidates[id] ?: 0, score)
                         }
                         if (usernameId == null) usernameId = id
-                    }
-                    hints.any { it.contains("password", ignoreCase = true) } -> {
-                        if (score > 0) {
-                            passwordCandidates[id] = maxOf(passwordCandidates[id] ?: 0, score)
-                        }
-                        if (passwordId == null) passwordId = id
                     }
                 }
             }
@@ -398,6 +407,9 @@ class PassForgeAutofillService : AutofillService() {
         if (text.contains("password") || text.contains("pass") || text.contains("pwd")) score += 7
         if (text.contains("input") || text.contains("edit")) score += 2
         if (text.contains("hidden")) score -= 3
+
+        if (text.contains("password") || text.contains("pass") || text.contains("pwd")) score += 20
+        if (text.contains("email") || text.contains("username") || text.contains("login")) score += 10
 
         return score
     }

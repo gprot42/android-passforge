@@ -339,18 +339,45 @@ class KeePassRepository(private val context: Context) {
 
         val baseDomain = extractBaseDomain(normalizedDomain)
 
-        return _state.value.entries.filter { entry ->
+        val ranked = _state.value.entries.mapNotNull { entry ->
             val entryDomain = extractDomainFromUrl(entry.url)
-            if (entryDomain.isEmpty()) return@filter false
+            if (entryDomain.isEmpty()) return@mapNotNull null
 
             val entryBase = extractBaseDomain(entryDomain)
+            val score = when {
+                entryDomain == normalizedDomain -> 100
+                normalizedDomain.endsWith(".$entryDomain") -> 60
+                entryDomain.endsWith(".$normalizedDomain") -> 50
+                baseDomain.isNotEmpty() && entryBase == baseDomain -> 10
+                else -> 0
+            }
 
-            entryDomain == normalizedDomain ||
-            normalizedDomain.endsWith(".$entryDomain") ||
-            entryDomain.endsWith(".$normalizedDomain") ||
-            (baseDomain.isNotEmpty() && entryBase == baseDomain)
+            if (score > 0) RankedDomainMatch(score, entryDomain, entry) else null
         }
+
+        val sorted = ranked.sortedWith(
+            compareByDescending<RankedDomainMatch> { it.score }
+                .thenByDescending { it.entryDomain.length }
+                .thenBy { it.entry.title.lowercase() }
+        )
+
+        if (sorted.isNotEmpty()) {
+            Debug.log(
+                "findEntriesForDomain: domain=$normalizedDomain, matches=" +
+                    sorted.take(5).joinToString(" | ") {
+                        "${it.entry.title.ifEmpty { "(untitled)" }}@${it.entryDomain}#${it.score}"
+                    }
+            )
+        }
+
+        return sorted.map { it.entry }
     }
+
+    private data class RankedDomainMatch(
+        val score: Int,
+        val entryDomain: String,
+        val entry: KeeEntry
+    )
 
     private fun extractDomainFromUrl(url: String): String {
         val trimmed = url.trim()

@@ -81,6 +81,19 @@ class UnlockActivity : ComponentActivity() {
         val passwordIds = intent.getParcelableArrayExtra(EXTRA_PASSWORD_IDS)
             ?.filterIsInstance<AutofillId>() ?: emptyList()
         
+        if (isAutofill && repository.state.value.isUnlocked && (usernameIds.isNotEmpty() || passwordIds.isNotEmpty())) {
+            Debug.log("UnlockActivity: DB already unlocked, fast path")
+            val resultIntent = buildAutofillResult(webDomain, packageName, usernameIds, passwordIds)
+            if (resultIntent != null) {
+                Debug.log("UnlockActivity: fast path returning dataset")
+                setResult(Activity.RESULT_OK, resultIntent)
+            } else {
+                setResult(Activity.RESULT_OK)
+            }
+            finish()
+            return
+        }
+        
         setContent {
             PassForgeTheme {
                 UnlockScreen(
@@ -130,8 +143,8 @@ class UnlockActivity : ComponentActivity() {
         Debug.log("buildAutofillResult: found ${entries.size} entries")
         
         if (entries.isEmpty()) return null
-        
-        val entry = entries.first()
+
+        val entry = pickBestEntry(entries, usernameIds, passwordIds)
         Debug.log("buildAutofillResult: adding entry '${entry.title}' user='${entry.username}'")
         
         val presentation = RemoteViews(applicationContext.packageName, android.R.layout.simple_list_item_2).apply {
@@ -150,6 +163,46 @@ class UnlockActivity : ComponentActivity() {
         return Intent().apply {
             putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, builder.build())
         }
+    }
+
+    private fun pickBestEntry(
+        entries: List<com.passforge.data.KeeEntry>,
+        usernameIds: List<AutofillId>,
+        passwordIds: List<AutofillId>
+    ): com.passforge.data.KeeEntry {
+        if (entries.size == 1) return entries.first()
+
+        fun usernameScore(username: String): Int {
+            val value = username.trim()
+            val hasSpaces = value.contains(' ')
+            val emailRegex = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
+            return when {
+                emailRegex.matches(value) -> 3
+                !hasSpaces && value.contains("@") -> 2
+                !hasSpaces -> 1
+                else -> 0
+            }
+        }
+
+        fun titlePenalty(title: String): Int {
+            val t = title.lowercase()
+            return when {
+                t.contains("universal login") || t.contains("group travel") -> 2
+                else -> 0
+            }
+        }
+
+        fun effectiveScore(entry: com.passforge.data.KeeEntry): Int {
+            return usernameScore(entry.username) - titlePenalty(entry.title)
+        }
+
+        return entries
+            .sortedWith(
+                compareByDescending<com.passforge.data.KeeEntry> { effectiveScore(it) }
+                    .thenBy { it.username.length }
+                    .thenBy { it.title.length }
+            )
+            .first()
     }
 }
 
